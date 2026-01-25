@@ -1,4 +1,5 @@
-# ---- Run ONCE in the Console to install packages ----
+# ======================= app.R ============================
+
 
 install.packages(c(
   "shiny",
@@ -9,10 +10,9 @@ install.packages(c(
   "readr",
   "tidyr",
   "scales",
-  "colourpicker"
+  "colourpicker",
+  "RColorBrewer"
 ))
-
-# ======================= app.R ============================
 
 library(shiny)
 library(ggplot2)
@@ -23,6 +23,7 @@ library(readr)
 library(tidyr)
 library(scales)
 library(colourpicker)
+library(RColorBrewer)
 
 ui <- fluidPage(
   titlePanel("Brand Positioning PCA Dashboard"),
@@ -122,6 +123,11 @@ ui <- fluidPage(
           "Loadings",
           br(),
           DTOutput("loadings_table")
+        ),
+        tabPanel(
+          "Attribute–PC correlations",
+          br(),
+          DTOutput("attr_pc_cor_table")
         ),
         tabPanel(
           "PCA biplot",
@@ -256,7 +262,7 @@ server <- function(input, output, session) {
     prcomp(X, center = TRUE, scale. = isTRUE(input$scale))
   })
   
-  # --- Eigenvalues / variance table (XLSTAT-style) --------------------------
+  # --- Eigenvalues / variance table ----------------------------------------
   output$eig_table <- renderDT({
     req(pca_res())
     eig <- pca_res()$sdev^2
@@ -278,7 +284,7 @@ server <- function(input, output, session) {
     )
   })
   
-  # --- Scree plot -----------------------------------------------------------
+  # --- Scree plot (simplified) ---------------------------------------------
   output$scree_plot <- renderPlot({
     req(pca_res())
     eig <- pca_res()$sdev^2
@@ -291,8 +297,6 @@ server <- function(input, output, session) {
     
     ggplot(df, aes(x = PC, y = Var)) +
       geom_col(fill = "steelblue", alpha = 0.7) +
-      geom_point(color = "red", size = 2.5) +
-      geom_line(aes(group = 1), color = "red", linewidth = 0.7) +
       scale_y_continuous(labels = percent_format(accuracy = 1)) +
       labs(
         x = "Principal component",
@@ -323,76 +327,100 @@ server <- function(input, output, session) {
     )
   })
   
-  # --- PCA biplot with selectable components & user colours -----------------
+  # --- Attribute–PC correlation table --------------------------------------
+  output$attr_pc_cor_table <- renderDT({
+    req(pca_res(), dat_filtered(), input$vars)
+    
+    df  <- dat_filtered()
+    X   <- df[, input$vars, drop = FALSE]
+    
+    # Keep only numeric columns explicitly
+    num_idx <- sapply(X, is.numeric)
+    X       <- X[, num_idx, drop = FALSE]
+    
+    X <- mutate_all(X, as.numeric)
+    
+    keep <- sapply(X, function(z) var(z, na.rm = TRUE) > 1e-8)
+    X    <- X[, keep, drop = FALSE]
+    
+    scores <- as.data.frame(pca_res()$x)
+    stopifnot(nrow(X) == nrow(scores))
+    
+    cor_mat <- cor(as.matrix(X), as.matrix(scores), use = "pairwise.complete.obs")
+    
+    # Build data frame: first rownames as Variable, then numeric matrix
+    cor_df <- as.data.frame(cor_mat)
+    cor_df$Variable <- rownames(cor_df)
+    
+    # Separate numeric vs label, round only numeric
+    var_col <- cor_df$Variable
+    num_part <- cor_df[, setdiff(names(cor_df), "Variable"), drop = FALSE]
+    num_part <- round(num_part, 3)
+    
+    cor_df <- cbind(Variable = var_col, num_part)
+    
+    datatable(
+      cor_df,
+      options = list(pageLength = 20, scrollX = TRUE),
+      rownames = FALSE
+    )
+  })
+  
+  
+  # --- PCA biplot  --------------------------------
+  # --- PCA biplot: scores + attribute points (no arrows) --------------------
   output$pca_biplot <- renderPlot({
     req(pca_res(), dat_filtered(), input$vars)
-    df <- dat_filtered()
+    df  <- dat_filtered()
     pca <- pca_res()
     
-    # Determine which PCs to use
     pc_x <- input$pc_x
     pc_y <- input$pc_y
     
-    # Optionally swap axes
     if (isTRUE(input$swap_axes)) {
-      tmp <- pc_x
+      tmp  <- pc_x
       pc_x <- pc_y
       pc_y <- tmp
     }
     
-    # Ensure we have enough PCs
     n_comp <- ncol(pca$x)
     needed <- max(as.numeric(sub("PC", "", c(pc_x, pc_y))))
     validate(
-      need(n_comp >= needed, paste0("PCA has only ", n_comp, " components; cannot plot ", pc_x, " vs ", pc_y, "."))
+      need(n_comp >= needed, paste0("PCA has only ", n_comp,
+                                    " components; cannot plot ", pc_x, " vs ", pc_y, "."))
     )
     
+    # Scores (brands)
     scores <- as.data.frame(pca$x)
     scores$Brand <- df[[1]]
-    
-    loadings <- as.data.frame(pca$rotation)
-    loadings$Variable <- rownames(loadings)
-    
-    # Restrict to chosen components
     scores2 <- scores[, c(pc_x, pc_y, "Brand")]
     colnames(scores2)[1:2] <- c("PCx", "PCy")
     
+    # Loadings (attributes) as points
+    loadings <- as.data.frame(pca$rotation)
+    loadings$Variable <- rownames(loadings)
     loadings2 <- loadings[, c(pc_x, pc_y, "Variable")]
     colnames(loadings2)[1:2] <- c("PCx", "PCy")
     
-    # scale loadings into same space
-    scale_factor <- max(abs(scores2[, c("PCx", "PCy")])) * 0.8
+    # Scale loadings into same space as scores
+    scale_factor <- max(abs(scores2$PCx), abs(scores2$PCy)) * 0.8
     loadings2$PCx <- loadings2$PCx * scale_factor
     loadings2$PCy <- loadings2$PCy * scale_factor
     
-    # limits incl. 0 for quadrant axes
+    # Axis limits with padding
     all_x <- c(scores2$PCx, loadings2$PCx, 0)
     all_y <- c(scores2$PCy, loadings2$PCy, 0)
-    
-    x_pad <- diff(range(all_x)) * 0.25
-    y_pad <- diff(range(all_y)) * 0.25
-    
-    xlim <- c(min(all_x) - x_pad, max(all_x) + x_pad)
-    ylim <- c(min(all_y) - y_pad, max(all_y) + y_pad)
+    x_pad <- diff(range(all_x)) * 0.1
+    y_pad <- diff(range(all_y)) * 0.1
+    xlim  <- range(all_x) + c(-x_pad, x_pad)
+    ylim  <- range(all_y) + c(-y_pad, y_pad)
     
     var_expl <- (pca$sdev^2 / sum(pca$sdev^2)) * 100
     pc_index_x <- as.numeric(sub("PC", "", pc_x))
     pc_index_y <- as.numeric(sub("PC", "", pc_y))
     
-    # colours actually used
-    b_cols_all <- brand_colors()
-    v_cols_all <- var_colors()
-    
-    brand_levels <- unique(scores2$Brand)
-    var_levels <- unique(loadings2$Variable)
-    
-    b_cols <- b_cols_all[brand_levels]
-    v_cols <- v_cols_all[var_levels]
-    
-    scores2$BrandCol <- b_cols[match(scores2$Brand, brand_levels)]
-    loadings2$VarCol <- v_cols[match(loadings2$Variable, var_levels)]
-    
     ggplot() +
+      # axes through origin
       geom_hline(yintercept = 0, colour = "black") +
       geom_vline(xintercept = 0, colour = "black") +
       
@@ -400,51 +428,48 @@ server <- function(input, output, session) {
       geom_point(
         data = scores2,
         aes(x = PCx, y = PCy),
-        colour = scores2$BrandCol,
-        size = input$point_size, alpha = 0.9
+        size = input$point_size,
+        alpha = 0.9,
+        colour = "black"
       ) +
       geom_text_repel(
         data = scores2,
         aes(x = PCx, y = PCy, label = Brand),
-        colour = scores2$BrandCol,
         size = input$text_size,
         fontface = "bold",
         max.overlaps = Inf,
-        force = input$repel_force,
-        box.padding = 0.5,
-        point.padding = 0.3
+        force = input$repel_force
       ) +
       
-      # attribute loadings
+      # attribute points + labels (no arrows)
       geom_point(
         data = loadings2,
         aes(x = PCx, y = PCy),
-        colour = loadings2$VarCol,
-        size = input$point_size, alpha = 0.9
+        size = input$point_size,
+        alpha = 0.9,
+        colour = "red"
       ) +
       geom_text_repel(
         data = loadings2,
         aes(x = PCx, y = PCy, label = Variable),
-        colour = loadings2$VarCol,
+        colour = "red",
         size = input$text_size,
         fontface = "bold",
         max.overlaps = Inf,
-        force = input$repel_force + 1,
-        box.padding = 0.7,
-        point.padding = 0.4
+        force = input$repel_force
       ) +
       
       scale_x_continuous(limits = xlim, expand = c(0, 0)) +
       scale_y_continuous(limits = ylim, expand = c(0, 0)) +
       theme(
         panel.background = element_rect(fill = "white", colour = NA),
-        plot.background = element_rect(fill = "white", colour = NA),
+        plot.background  = element_rect(fill = "white", colour = NA),
         panel.grid.major = element_blank(),
         panel.grid.minor = element_blank(),
-        axis.line = element_blank(),
-        axis.ticks = element_blank(),
-        axis.title = element_text(face = "bold"),
-        text = element_text(size = 14)
+        axis.line        = element_blank(),
+        axis.ticks       = element_blank(),
+        axis.title       = element_text(face = "bold"),
+        text             = element_text(size = 14)
       ) +
       labs(
         title = paste0("PCA biplot – ", pc_x, " vs ", pc_y),
@@ -452,6 +477,9 @@ server <- function(input, output, session) {
         y = paste0(pc_y, " (", round(var_expl[pc_index_y], 1), "%)")
       )
   })
+  
+  
+  
   
   # --- Downloads ------------------------------------------------------------
   output$download_scores <- downloadHandler(
